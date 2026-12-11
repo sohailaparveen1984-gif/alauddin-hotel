@@ -1,0 +1,6 @@
+{
+  "name": "Noor Mahal — Royal Mughlai Cuisine",
+  "description": "Royal Mughlai fine dining featuring slow-cooked Chicken Dum Biryani, culinary craftsmanship, online reservations, and an administrative management suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
