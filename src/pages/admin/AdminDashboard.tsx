@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, type AuthStatusResponse } from '../../lib/api';
+import { useReservationRealtime } from '../../hooks/useReservationRealtime';
 import type {
   AdminCustomer,
   AdminDeskPreferences,
@@ -205,6 +206,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       void loadDashboardData();
     }
   }, [session, loadDashboardData]);
+
+  const handleLogout = useCallback(() => {
+    if (session?.token) {
+      void api.logoutAdmin(session.token).catch(() => {});
+    }
+    onSessionChange(null);
+  }, [session?.token, onSessionChange]);
+
+  useReservationRealtime({
+    adminToken: session?.token || null,
+    onReservationCreated: useCallback(
+      (created) => {
+        if (activeTab !== 'reservations') {
+          notify(`New table request ${created.confirmation_code} (${created.customer_name}).`);
+          void loadDashboardData();
+        }
+      },
+      [activeTab, loadDashboardData, notify]
+    ),
+  });
 
   const metrics = useMemo(
     () =>
@@ -563,7 +584,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <button
             type="button"
             title="Logout"
-            onClick={() => onSessionChange(null)}
+            onClick={handleLogout}
             className={`w-full flex items-center ${
               sidebarCollapsed ? 'justify-center px-2' : 'gap-3 px-3'
             } py-2 text-xs font-medium text-red-700 hover:bg-red-50 cursor-pointer`}
@@ -627,7 +648,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onSessionChange(null)}
+                onClick={handleLogout}
                 className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-red-700"
               >
                 <LogOut className="w-4 h-4" />
@@ -668,7 +689,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onSessionChange(null)}
+              onClick={handleLogout}
               className="px-3.5 py-1.5 bg-[#291B17] text-white text-xs font-medium hover:bg-[#641D26] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Logout

@@ -23,7 +23,9 @@ import {
   getMenuItems,
   getPublicCategories,
   getPublicSiteConfig,
+  getReservationById,
   getRestaurantSettings,
+  getSlotAvailabilityForDate,
   listCustomersAdmin,
   listGalleryItems,
   listOffersAdmin,
@@ -32,6 +34,7 @@ import {
   listReviews,
   logAdminActivity,
   OrderValidationError,
+  ReservationConflictError,
   updateAdminPreferences,
   updateCustomerAdmin,
   updateGalleryItemAdmin,
@@ -40,15 +43,22 @@ import {
   updateReviewAdmin,
   upsertAdminProfile,
   validateOfferCode,
+  verifyPublicBookingLookup,
 } from './db.ts';
+import { realtimeHub } from './realtime.ts';
 import {
+  AsyncConcurrencyGate,
   detectImageMagicMime,
   getSessionSecret,
-  hashPassword,
+  hashPasswordAsync,
+  hasPrototypePollutionKeys,
+  invalidateAllPriorSessions,
+  revokeSessionToken,
+  signBookingWatchToken,
   signSessionToken,
   SlidingWindowRateLimiter,
   timingSafeStringMatch,
-  verifyPassword,
+  verifyPasswordAsync,
   verifySessionToken,
   type SessionTokenPayload,
 } from './security.ts';
@@ -73,6 +83,7 @@ import {
   reservationStatusUpdateSchema,
   restaurantSettingsUpdateSchema,
 } from '../utils/validation.ts';
+import { isValidReservationDateString } from '../utils/reservationAvailability.ts';
 
 export interface AuthenticatedRequest extends Request {
   admin?: SessionTokenPayload;
@@ -98,17 +109,16 @@ const upload = multer({
   },
 });
 
-const reservationLimiter = new SlidingWindowRateLimiter(8, 15 * 60 * 1000);
-const orderLimiter = new SlidingWindowRateLimiter(12, 15 * 60 * 1000);
-const reviewLimiter = new SlidingWindowRateLimiter(6, 15 * 60 * 1000);
-const loginLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
+const globalApiLimiter = new SlidingWindowRateLimiter(300, 60 * 1000, 15_000);
+const reservationLimiter = new SlidingWindowRateLimiter(12, 15 * 60 * 1000, 15_000);
+const lookupLimiter = new SlidingWindowRateLimiter(25, 10 * 60 * 1000, 15_000);
+const orderLimiter = new SlidingWindowRateLimiter(12, 15 * 60 * 1000, 15_000);
+const reviewLimiter = new SlidingWindowRateLimiter(6, 15 * 60 * 1000, 15_000);
+const loginLimiter = new SlidingWindowRateLimiter(15, 15 * 60 * 1000, 15_000);
+const authConcurrencyGate = new AsyncConcurrencyGate(64, 1500);
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.ip || 'unknown';
+  return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
 }
 
 export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -143,6 +153,8 @@ export function createApp() {
   // Security Headers Middleware
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
@@ -182,9 +194,9 @@ export function createApp() {
           "script-src 'self' https://maps.googleapis.com https://maps.gstatic.com",
           "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
           "font-src 'self' https://fonts.gstatic.com data:",
-          "img-src 'self' data: blob: https://maps.googleapis.com https://maps.gstatic.com https://*.ggpht.com https://*.googleusercontent.com",
-          "connect-src 'self' https://maps.googleapis.com https://maps.gstatic.com",
-          "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com",
+          "img-src 'self' data: blob: https:",
+          "connect-src 'self' ws: wss: https://maps.googleapis.com https://maps.gstatic.com",
+          "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.run.app",
           "object-src 'none'",
           "base-uri 'self'",
         ].join('; ')
@@ -199,7 +211,26 @@ export function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '100kb', strict: true }));
+
+  // Reject prototype-pollution payloads & enforce global API rate ceiling
+  app.use('/api', (req, res, next) => {
+    if (req.path !== '/health') {
+      const rate = globalApiLimiter.consume(`api:${getClientIp(req)}`);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: `Rate limit exceeded. Please wait ${rate.retryAfterSec} seconds.`,
+        });
+        return;
+      }
+    }
+    if (hasPrototypePollutionKeys(req.body) || hasPrototypePollutionKeys(req.query)) {
+      res.status(400).json({ error: 'Invalid request payload keys.' });
+      return;
+    }
+    next();
+  });
 
   // Serve uploaded images safely
   app.use(
@@ -208,6 +239,7 @@ export function createApp() {
       fallthrough: true,
       setHeaders: (res) => {
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
         res.setHeader('Cache-Control', 'public, max-age=86400');
       },
     })
@@ -394,6 +426,67 @@ export function createApp() {
     }
   });
 
+  app.get('/api/reservations/availability', (req, res) => {
+    const rawDate =
+      typeof req.query.date === 'string' && req.query.date.trim()
+        ? req.query.date.trim()
+        : new Date().toISOString().slice(0, 10);
+
+    if (!isValidReservationDateString(rawDate)) {
+      res.status(400).json({ error: 'Please select a valid date within the next 180 days.' });
+      return;
+    }
+
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(getSlotAvailabilityForDate(rawDate));
+    } catch (err) {
+      console.error('Availability read error:', err);
+      res.status(500).json({ error: 'Unable to check table availability right now.' });
+    }
+  });
+
+  app.get('/api/reservations/status', (req, res) => {
+    const ip = getClientIp(req);
+    const rate = lookupLimiter.consume(`lookup:${ip}`);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many status checks. Please wait ${rate.retryAfterSec} seconds.`,
+      });
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const phone = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+    if (!code || code.length > 20 || !phone || phone.replace(/\D/g, '').length < 4) {
+      res.status(400).json({
+        error: 'Please enter your reference code and at least the last 4 digits of your phone number.',
+      });
+      return;
+    }
+
+    try {
+      const booking = verifyPublicBookingLookup(code, phone);
+      if (!booking) {
+        res.status(404).json({
+          error: 'No matching reservation found for that reference code and phone number.',
+        });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        booking: {
+          ...booking,
+          watchToken: signBookingWatchToken(booking.confirmation_code),
+        },
+      });
+    } catch (err) {
+      console.error('Reservation status lookup error:', err);
+      res.status(500).json({ error: 'Unable to verify reservation status right now.' });
+    }
+  });
+
   app.post('/api/reservations', (req, res) => {
     if (!getPublicSiteConfig().onlineReservationsEnabled) {
       res.status(403).json({
@@ -436,8 +529,25 @@ export function createApp() {
         guest_count: parsed.data.guest_count,
         special_requests: parsed.data.special_requests || null,
       });
-      res.status(201).json({ reservation: created });
+
+      realtimeHub.broadcastReservationCreated(created);
+
+      res.status(201).json({
+        reservation: {
+          id: created.id,
+          confirmation_code: created.confirmation_code,
+          status: created.status,
+          reservation_date: created.reservation_date,
+          reservation_time: created.reservation_time,
+          guest_count: created.guest_count,
+        },
+        watchToken: signBookingWatchToken(created.confirmation_code),
+      });
     } catch (err) {
+      if (err instanceof ReservationConflictError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       console.error('Reservation create error:', err);
       res.status(500).json({ error: 'Unable to save reservation right now.' });
     }
@@ -455,7 +565,7 @@ export function createApp() {
     });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', async (req, res) => {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
     if (envPasscode) {
       res.status(403).json({
@@ -486,7 +596,7 @@ export function createApp() {
       return;
     }
 
-    const passwordHash = hashPassword(pwCheck.data);
+    const passwordHash = await hashPasswordAsync(pwCheck.data);
     const admin = upsertAdminProfile(emailRaw, passwordHash);
     logAdminActivity(admin.id, 'ADMIN_SETUP_CLAIMED', 'profile', admin.id, emailRaw);
 
@@ -503,7 +613,7 @@ export function createApp() {
     });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const ip = getClientIp(req);
     const rate = loginLimiter.consume(`login:${ip}`);
     if (!rate.allowed) {
@@ -522,70 +632,88 @@ export function createApp() {
       return;
     }
 
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    let profile = getAdminProfile();
+    const gated = await authConcurrencyGate.run(async () => {
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      const profile = getAdminProfile();
 
-    if (envPasscode) {
-      if (!timingSafeStringMatch(passwordRaw, envPasscode)) {
-        if (profile) {
-          logAdminActivity(profile.id, 'AUTH_LOGIN_FAILED', 'profile', profile.id, 'env_passcode');
+      if (envPasscode) {
+        if (!timingSafeStringMatch(passwordRaw, envPasscode)) {
+          if (profile) {
+            logAdminActivity(profile.id, 'AUTH_LOGIN_FAILED', 'profile', profile.id, 'env_passcode');
+          }
+          return { ok: false as const, status: 401, error: 'Invalid administrator credentials.' };
         }
-        res.status(401).json({ error: 'Invalid administrator credentials.' });
-        return;
+        const targetEmail = emailRaw || profile?.email || 'admin@alauddinhotel.in';
+        const ensuredProfile = profile ?? upsertAdminProfile(targetEmail, null);
+        logAdminActivity(
+          ensuredProfile.id,
+          'AUTH_LOGIN_SUCCESS',
+          'profile',
+          ensuredProfile.id,
+          ensuredProfile.email
+        );
+        const { token, expiresAt } = signSessionToken({
+          id: ensuredProfile.id,
+          email: ensuredProfile.email,
+          role: 'admin',
+        });
+        return {
+          ok: true as const,
+          payload: {
+            token,
+            expiresAt,
+            admin: { id: ensuredProfile.id, email: ensuredProfile.email, role: 'admin' as const },
+          },
+        };
       }
-      const targetEmail = emailRaw || profile?.email || 'admin@alauddinhotel.in';
-      const ensuredProfile = profile ?? upsertAdminProfile(targetEmail, null);
-      logAdminActivity(
-        ensuredProfile.id,
-        'AUTH_LOGIN_SUCCESS',
-        'profile',
-        ensuredProfile.id,
-        ensuredProfile.email
-      );
+
+      if (!profile?.password_hash) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'Administrator account is not yet initialized.',
+        };
+      }
+
+      const emailMatches = !emailRaw || timingSafeStringMatch(emailRaw, profile.email.toLowerCase());
+      const passwordMatches = await verifyPasswordAsync(passwordRaw, profile.password_hash);
+
+      if (!emailMatches || !passwordMatches) {
+        logAdminActivity(profile.id, 'AUTH_LOGIN_FAILED', 'profile', profile.id, emailRaw || 'unknown');
+        return { ok: false as const, status: 401, error: 'Invalid administrator credentials.' };
+      }
+
+      logAdminActivity(profile.id, 'AUTH_LOGIN_SUCCESS', 'profile', profile.id, profile.email);
       const { token, expiresAt } = signSessionToken({
-        id: ensuredProfile.id,
-        email: ensuredProfile.email,
+        id: profile.id,
+        email: profile.email,
         role: 'admin',
       });
-      res.json({
-        token,
-        expiresAt,
-        admin: { id: ensuredProfile.id, email: ensuredProfile.email, role: 'admin' },
-      });
-      return;
-    }
-
-    if (!profile?.password_hash) {
-      res.status(400).json({
-        error: 'Administrator account is not yet initialized.',
-      });
-      return;
-    }
-
-    const emailMatches = !emailRaw || timingSafeStringMatch(emailRaw, profile.email.toLowerCase());
-    const passwordMatches = verifyPassword(passwordRaw, profile.password_hash);
-
-    if (!emailMatches || !passwordMatches) {
-      logAdminActivity(profile.id, 'AUTH_LOGIN_FAILED', 'profile', profile.id, emailRaw || 'unknown');
-      res.status(401).json({ error: 'Invalid administrator credentials.' });
-      return;
-    }
-
-    logAdminActivity(profile.id, 'AUTH_LOGIN_SUCCESS', 'profile', profile.id, profile.email);
-    const { token, expiresAt } = signSessionToken({
-      id: profile.id,
-      email: profile.email,
-      role: 'admin',
+      return {
+        ok: true as const,
+        payload: {
+          token,
+          expiresAt,
+          admin: { id: profile.id, email: profile.email, role: 'admin' as const },
+        },
+      };
     });
 
-    res.json({
-      token,
-      expiresAt,
-      admin: { id: profile.id, email: profile.email, role: 'admin' },
-    });
+    if (!gated.ok) {
+      res.setHeader('Retry-After', '2');
+      res.status(503).json({ error: 'Authentication server is momentarily busy. Please retry.' });
+      return;
+    }
+
+    if (!gated.value.ok) {
+      res.status(gated.value.status).json({ error: gated.value.error });
+      return;
+    }
+
+    res.json(gated.value.payload);
   });
 
-  app.post('/api/auth/desk-login', (req, res) => {
+  app.post('/api/auth/desk-login', async (req, res) => {
     const ip = getClientIp(req);
     const rate = loginLimiter.consume(`desk-login:${ip}`);
     if (!rate.allowed) {
@@ -604,68 +732,85 @@ export function createApp() {
       return;
     }
 
-    const expectedDeskName = (
-      process.env.ADMIN_DESK_NAME?.trim() || 'alauddin hotel'
-    )
-      .toLowerCase()
-      .replace(/\s+/g, ' ');
-    const providedName = parsed.data.name.toLowerCase().replace(/\s+/g, ' ');
-    const nameMatches = timingSafeStringMatch(providedName, expectedDeskName);
+    const gated = await authConcurrencyGate.run(async () => {
+      const expectedDeskName = (
+        process.env.ADMIN_DESK_NAME?.trim() || 'alauddin hotel'
+      )
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
+      const providedName = parsed.data.name.toLowerCase().replace(/\s+/g, ' ');
+      const nameMatches = timingSafeStringMatch(providedName, expectedDeskName);
 
-    const envDeskPassword = process.env.ADMIN_DESK_PASSWORD?.trim();
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    let profile = getAdminProfile();
+      const envDeskPassword = process.env.ADMIN_DESK_PASSWORD?.trim();
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      const profile = getAdminProfile();
 
-    let passwordMatches = false;
-    if (envDeskPassword) {
-      passwordMatches = timingSafeStringMatch(parsed.data.password, envDeskPassword);
-    } else {
-      if (profile?.password_hash && verifyPassword(parsed.data.password, profile.password_hash)) {
-        passwordMatches = true;
-      } else if (envPasscode && timingSafeStringMatch(parsed.data.password, envPasscode)) {
-        passwordMatches = true;
+      let passwordMatches = false;
+      if (envDeskPassword) {
+        passwordMatches = timingSafeStringMatch(parsed.data.password, envDeskPassword);
+      } else if (profile?.password_hash) {
+        passwordMatches = await verifyPasswordAsync(parsed.data.password, profile.password_hash);
+      } else if (envPasscode) {
+        passwordMatches = timingSafeStringMatch(parsed.data.password, envPasscode);
       }
-    }
 
-    if (!nameMatches || !passwordMatches) {
-      if (profile) {
-        logAdminActivity(
-          profile.id,
-          'AUTH_DESK_LOGIN_FAILED',
-          'profile',
-          profile.id,
-          parsed.data.name
-        );
+      if (!nameMatches || !passwordMatches) {
+        if (profile) {
+          logAdminActivity(
+            profile.id,
+            'AUTH_DESK_LOGIN_FAILED',
+            'profile',
+            profile.id,
+            parsed.data.name
+          );
+        }
+        return {
+          ok: false as const,
+          status: 401,
+          error: 'Invalid Name or Admin Desk Password. Please check your credentials.',
+        };
       }
-      res.status(401).json({
-        error: 'Invalid Name or Admin Desk Password. Please check your credentials.',
+
+      const ensuredProfile = profile ?? upsertAdminProfile('admin@alauddinhotel.in', null);
+      logAdminActivity(
+        ensuredProfile.id,
+        'AUTH_DESK_LOGIN_SUCCESS',
+        'profile',
+        ensuredProfile.id,
+        parsed.data.name
+      );
+
+      const { token, expiresAt } = signSessionToken({
+        id: ensuredProfile.id,
+        email: ensuredProfile.email,
+        role: 'admin',
       });
+
+      return {
+        ok: true as const,
+        payload: {
+          token,
+          expiresAt,
+          admin: { id: ensuredProfile.id, email: ensuredProfile.email, role: 'admin' as const },
+        },
+      };
+    });
+
+    if (!gated.ok) {
+      res.setHeader('Retry-After', '2');
+      res.status(503).json({ error: 'Authentication server is momentarily busy. Please retry.' });
       return;
     }
 
-    const ensuredProfile = profile ?? upsertAdminProfile('admin@alauddinhotel.in', null);
-    logAdminActivity(
-      ensuredProfile.id,
-      'AUTH_DESK_LOGIN_SUCCESS',
-      'profile',
-      ensuredProfile.id,
-      parsed.data.name
-    );
+    if (!gated.value.ok) {
+      res.status(gated.value.status).json({ error: gated.value.error });
+      return;
+    }
 
-    const { token, expiresAt } = signSessionToken({
-      id: ensuredProfile.id,
-      email: ensuredProfile.email,
-      role: 'admin',
-    });
-
-    res.json({
-      token,
-      expiresAt,
-      admin: { id: ensuredProfile.id, email: ensuredProfile.email, role: 'admin' },
-    });
+    res.json(gated.value.payload);
   });
 
-  app.post('/api/auth/recover', (req, res) => {
+  app.post('/api/auth/recover', async (req, res) => {
     const ip = getClientIp(req);
     const rate = loginLimiter.consume(`recover:${ip}`);
     if (!rate.allowed) {
@@ -698,13 +843,15 @@ export function createApp() {
 
     const profile = getAdminProfile();
     const targetEmail = profile?.email || 'admin@alauddinhotel.in';
-    const updated = upsertAdminProfile(targetEmail, hashPassword(pwCheck.data));
+    const nextHash = await hashPasswordAsync(pwCheck.data);
+    const updated = upsertAdminProfile(targetEmail, nextHash);
+    invalidateAllPriorSessions();
     logAdminActivity(updated.id, 'AUTH_PASSWORD_RECOVERED', 'profile', updated.id, targetEmail);
 
     res.json({ ok: true, message: 'Administrator password updated. You may now sign in.' });
   });
 
-  app.post('/api/auth/change-password', requireAdmin, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/change-password', requireAdmin, async (req: AuthenticatedRequest, res) => {
     if (process.env.ADMIN_DESK_PASSWORD?.trim()) {
       res.status(400).json({
         error: 'Password is managed by ADMIN_DESK_PASSWORD in server environment secrets.',
@@ -718,9 +865,9 @@ export function createApp() {
 
     const profile = getAdminProfile();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const matchesHash = Boolean(
-      profile?.password_hash && verifyPassword(currentPassword, profile.password_hash)
-    );
+    const matchesHash = profile?.password_hash
+      ? await verifyPasswordAsync(currentPassword, profile.password_hash)
+      : false;
     const matchesEnv = Boolean(
       envPasscode && timingSafeStringMatch(currentPassword, envPasscode)
     );
@@ -735,8 +882,18 @@ export function createApp() {
       return;
     }
 
-    upsertAdminProfile(profile.email, hashPassword(pwCheck.data));
+    const nextHash = await hashPasswordAsync(pwCheck.data);
+    upsertAdminProfile(profile.email, nextHash);
+    invalidateAllPriorSessions();
     logAdminActivity(profile.id, 'AUTH_PASSWORD_CHANGED', 'profile', profile.id, profile.email);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout', requireAdmin, (req: AuthenticatedRequest, res) => {
+    if (req.admin) {
+      revokeSessionToken(req.admin);
+      logAdminActivity(req.admin.sub, 'AUTH_LOGOUT', 'profile', req.admin.sub, req.admin.email);
+    }
     res.json({ ok: true });
   });
 
@@ -952,8 +1109,10 @@ export function createApp() {
     }
     const db = getDb();
     const existing = db
-      .prepare('SELECT id, confirmation_code, status FROM reservations WHERE id = ?')
-      .get(req.params.id) as { id: string; confirmation_code: string; status: string } | undefined;
+      .prepare('SELECT id, confirmation_code, status, reservation_date FROM reservations WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; confirmation_code: string; status: string; reservation_date: string }
+      | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Reservation not found.' });
       return;
@@ -969,6 +1128,10 @@ export function createApp() {
       existing.id,
       `${existing.confirmation_code}: ${existing.status} -> ${parsed.data.status}`
     );
+    const updated = getReservationById(existing.id);
+    if (updated) {
+      realtimeHub.broadcastReservationUpdated(updated, existing.reservation_date);
+    }
     res.json({ id: existing.id, status: parsed.data.status });
   });
 
@@ -980,8 +1143,10 @@ export function createApp() {
     }
     const db = getDb();
     const existing = db
-      .prepare('SELECT id, confirmation_code FROM reservations WHERE id = ?')
-      .get(req.params.id) as { id: string; confirmation_code: string } | undefined;
+      .prepare('SELECT id, confirmation_code, reservation_date FROM reservations WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; confirmation_code: string; reservation_date: string }
+      | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Reservation not found.' });
       return;
@@ -1009,14 +1174,20 @@ export function createApp() {
       existing.id,
       `${existing.confirmation_code}: ${parsed.data.customer_name}`
     );
-    res.json({ id: existing.id, ...parsed.data });
+    const updated = getReservationById(existing.id);
+    if (updated) {
+      realtimeHub.broadcastReservationUpdated(updated, existing.reservation_date);
+    }
+    res.json(updated ?? { id: existing.id, ...parsed.data });
   });
 
   app.delete('/api/admin/reservations/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
     const db = getDb();
     const existing = db
-      .prepare('SELECT id, confirmation_code FROM reservations WHERE id = ?')
-      .get(req.params.id) as { id: string; confirmation_code: string } | undefined;
+      .prepare('SELECT id, confirmation_code, reservation_date FROM reservations WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; confirmation_code: string; reservation_date: string }
+      | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Reservation not found.' });
       return;
@@ -1029,6 +1200,11 @@ export function createApp() {
       existing.id,
       existing.confirmation_code
     );
+    realtimeHub.broadcastReservationDeleted({
+      id: existing.id,
+      confirmation_code: existing.confirmation_code,
+      reservation_date: existing.reservation_date,
+    });
     res.json({ ok: true });
   });
 

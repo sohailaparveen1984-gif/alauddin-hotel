@@ -85,7 +85,7 @@ export const MenuPage: React.FC<MenuPageProps> = ({
   }, [items, activeCategory, dietFilter, searchQuery]);
 
   return (
-    <div className="max-w-[1360px] mx-auto px-5 md:px-10 py-10 md:py-12">
+    <div className="max-w-[1360px] mx-auto px-5 md:px-10 py-10 md:py-12 overflow-x-clip">
       {/* Header */}
       <div className="max-w-2xl mb-6">
         <p className="text-xs tracking-[0.22em] uppercase text-[#641D26] font-semibold mb-1.5">

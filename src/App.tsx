@@ -24,8 +24,9 @@ import type {
 gsap.registerPlugin(ScrollTrigger);
 
 function normalizeRoute(pathname: string): PublicRoute {
-  if (pathname === '/menu' || pathname === '/about' || pathname === '/contact' || pathname === '/admin') {
-    return pathname;
+  const cleaned = pathname.replace(/\/+$/, '') || '/';
+  if (cleaned === '/menu' || cleaned === '/about' || cleaned === '/contact' || cleaned === '/admin') {
+    return cleaned;
   }
   return '/';
 }
@@ -55,23 +56,37 @@ export default function App() {
   // Admin session is stored strictly in React memory (never localStorage)
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
 
-  const loadPublicData = useCallback(async () => {
+  const loadPublicData = useCallback(async (attempt = 0) => {
     try {
-      const [settingsData, menuData, configData, reviewsData, galleryData] = await Promise.all([
+      const [settingsRes, menuRes, configRes, reviewsRes, galleryRes] = await Promise.allSettled([
         api.getSettings(),
         api.getPublicMenu(),
-        api.getPublicConfig().catch(() => null),
-        api.getPublicReviews().catch(() => [] as AdminReview[]),
-        api.getPublicGallery().catch(() => [] as AdminGalleryItem[]),
+        api.getPublicConfig(),
+        api.getPublicReviews(),
+        api.getPublicGallery(),
       ]);
-      setSettings(settingsData);
-      if (configData) setPublicConfig(configData);
-      setMenuCategories(menuData.categories);
-      setMenuItems(menuData.items);
-      const featured = menuData.items.filter((item) => item.is_featured && item.is_available);
-      setFeaturedDishes(featured.length > 0 ? featured : menuData.items.slice(0, 4));
-      setPublicReviews(reviewsData);
-      setPublicGallery(galleryData);
+
+      if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
+      if (configRes.status === 'fulfilled') setPublicConfig(configRes.value);
+      if (reviewsRes.status === 'fulfilled') setPublicReviews(reviewsRes.value);
+      if (galleryRes.status === 'fulfilled') setPublicGallery(galleryRes.value);
+
+      if (menuRes.status === 'fulfilled') {
+        const menuData = menuRes.value;
+        setMenuCategories(menuData.categories);
+        setMenuItems(menuData.items);
+        const featured = menuData.items.filter((item) => item.is_featured && item.is_available);
+        const remainingAvailable = menuData.items.filter(
+          (item) => item.is_available && !featured.some((f) => f.id === item.id)
+        );
+        const unavailable = menuData.items.filter((item) => !item.is_available);
+        const showcaseList = [...featured, ...remainingAvailable, ...unavailable].slice(0, 4);
+        setFeaturedDishes(showcaseList);
+      } else if (attempt < 2) {
+        window.setTimeout(() => {
+          void loadPublicData(attempt + 1);
+        }, 700);
+      }
     } catch (err) {
       console.error('Failed to load initial restaurant data:', err);
     }

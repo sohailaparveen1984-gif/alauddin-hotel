@@ -45,7 +45,7 @@ export const HomePage: React.FC<HomePageProps> = ({
       <BiryaniBallet onReserveClick={() => onNavigate('/contact')} isActive={!introVisible} />
 
       {/* 2. Signature Dishes — Animated Black Conveyor Belt */}
-      <section className="max-w-[1360px] mx-auto px-5 md:px-10 py-16 md:py-24 border-t border-[#291B17]/10">
+      <section className="max-w-[1360px] mx-auto px-5 md:px-10 py-16 md:py-24 border-t border-[#291B17]/10 overflow-x-clip">
         <ConveyorBeltMenu
           items={showcase}
           eyebrow="From the Royal Deg"

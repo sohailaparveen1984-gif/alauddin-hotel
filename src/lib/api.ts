@@ -9,12 +9,14 @@ import type {
   AdminReview,
   AdminSession,
   CustomerTier,
+  DateSlotAvailability,
   DiningMode,
   MenuCategory,
   MenuItem,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
+  PublicBookingStatus,
   PublicSiteConfig,
   Reservation,
   ReservationStatus,
@@ -126,6 +128,25 @@ export const api = {
     return parseJson(res);
   },
 
+  async getReservationAvailability(date: string): Promise<DateSlotAvailability> {
+    const res = await fetch(
+      `/api/reservations/availability?date=${encodeURIComponent(date)}`,
+      { cache: 'no-store' }
+    );
+    return parseJson<DateSlotAvailability>(res);
+  },
+
+  async checkBookingStatus(
+    code: string,
+    phone: string
+  ): Promise<{ booking: PublicBookingStatus }> {
+    const sp = new URLSearchParams({ code, phone });
+    const res = await fetch(`/api/reservations/status?${sp.toString()}`, {
+      cache: 'no-store',
+    });
+    return parseJson<{ booking: PublicBookingStatus }>(res);
+  },
+
   async submitReservation(payload: {
     customer_name: string;
     phone: string;
@@ -144,6 +165,7 @@ export const api = {
       reservation_time: string;
       guest_count: number;
     };
+    watchToken?: string;
   }> {
     const res = await fetch('/api/reservations', {
       method: 'POST',
@@ -213,6 +235,14 @@ export const api = {
 
   async checkSession(token: string): Promise<{ admin: AdminSession['admin']; expiresAt: number }> {
     const res = await fetch('/api/auth/me', {
+      headers: authHeaders(token),
+    });
+    return parseJson(res);
+  },
+
+  async logoutAdmin(token: string): Promise<{ ok: boolean }> {
+    const res = await fetch('/api/auth/logout', {
+      method: 'POST',
       headers: authHeaders(token),
     });
     return parseJson(res);

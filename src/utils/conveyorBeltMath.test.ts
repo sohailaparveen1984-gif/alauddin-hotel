@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeBeltDashOffset,
   computeBeltSlats,
   computePlatePose,
+  computeStadiumPerimeter,
   getDishRingTheme,
   sampleStadiumPoint,
   wrapUnit,
@@ -48,6 +50,14 @@ test('computeBeltSlats creates requested count of curved slat paths', () => {
     assert.ok(Number.isFinite(s.cx) && Number.isFinite(s.cy));
     assert.ok(Number.isFinite(s.x2) && Number.isFinite(s.y2));
   }
+});
+
+test('computeStadiumPerimeter and computeBeltDashOffset wrap continuously around the belt', () => {
+  const perim = computeStadiumPerimeter(420, 121);
+  assert.ok(perim > 1590 && perim < 1610);
+  assert.equal(computeBeltDashOffset(0, perim), -0);
+  assert.ok(Math.abs(computeBeltDashOffset(0.5, perim) + perim / 2) < 1e-6);
+  assert.ok(Math.abs(computeBeltDashOffset(1, perim)) < 1e-6);
 });
 
 test('getDishRingTheme maps each curated Mughlai dish to its distinct signature rim color', () => {

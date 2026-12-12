@@ -208,3 +208,43 @@ export interface AdminSession {
   };
   expiresAt: number;
 }
+
+export interface SlotAvailabilityItem {
+  time: string;
+  bookedSeats: number;
+  remainingSeats: number;
+  maxSeats: number;
+  bookedTables: number;
+  remainingTables: number;
+  maxTables: number;
+  isAvailable: boolean;
+}
+
+export interface DateSlotAvailability {
+  date: string;
+  slots: Record<string, SlotAvailabilityItem>;
+  totalBookedSeats: number;
+  totalRemainingSeats: number;
+  updatedAt: string;
+}
+
+export interface PublicBookingStatus {
+  confirmation_code: string;
+  status: ReservationStatus;
+  reservation_date: string;
+  reservation_time: string;
+  guest_count: number;
+  watchToken?: string;
+}
+
+export type RealtimeServerMessage =
+  | { type: 'connected'; serverTime: string }
+  | { type: 'auth:ok' }
+  | { type: 'auth:error'; error: string }
+  | { type: 'slot:availability'; availability: DateSlotAvailability }
+  | { type: 'booking:status'; booking: PublicBookingStatus }
+  | { type: 'booking:deleted'; confirmation_code: string }
+  | { type: 'reservation:created'; reservation: Reservation }
+  | { type: 'reservation:updated'; reservation: Reservation }
+  | { type: 'reservation:deleted'; id: string; confirmation_code: string; reservation_date: string };
+

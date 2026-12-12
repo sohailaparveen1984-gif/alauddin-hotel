@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import gsap from 'gsap';
 import { motion } from 'motion/react';
 import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
 import {
-  computeBeltSlats,
+  computeBeltDashOffset,
   computePlatePose,
+  computeStadiumPerimeter,
   getDishRingTheme,
   wrapUnit,
 } from '../utils/conveyorBeltMath';
@@ -28,6 +29,10 @@ const VIEW_W = 1000;
 const VIEW_H = 480;
 const STRAIGHT_LEN = 420;
 const TRACK_RADIUS = 122;
+const SLAT_CENTER_RADIUS = 121;
+const TRACK_PERIMETER = computeStadiumPerimeter(STRAIGHT_LEN, SLAT_CENTER_RADIUS);
+const SLAT_STEP = TRACK_PERIMETER / SLAT_COUNT;
+const SLAT_DASH_ARRAY = `2.2 ${(SLAT_STEP - 2.2).toFixed(4)}`;
 
 export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
   items,
@@ -41,21 +46,31 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
   compactHeading = false,
   headerAction,
 }) => {
+  const rawUid = useId();
+  const svgUid = useMemo(() => rawUid.replace(/[^a-zA-Z0-9_-]/g, ''), [rawUid]);
+
   const dishes = useMemo(() => items.slice(0, 4), [items]);
   const rootRef = useRef<HTMLDivElement>(null);
   const beltStageRef = useRef<HTMLDivElement>(null);
+  const stageBoxRef = useRef<HTMLDivElement>(null);
+  const stageSizeRef = useRef<{ w: number; h: number }>({ w: VIEW_W, h: VIEW_H });
   const calligraphyPathRefs = useRef<Array<SVGPathElement | null>>([]);
-  const slatRefs = useRef<Array<SVGPathElement | null>>([]);
+  const slatTrackRef = useRef<SVGPathElement | null>(null);
   const plateRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const phaseRef = useRef(0.08);
   const hoveredIdRef = useRef<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
-  const pausedRef = useRef(false);
+  const pausedRef = useRef(!autoPlay);
+  const pressingRef = useRef(false);
+  const inViewRef = useRef(true);
+  const syncLoopRef = useRef<() => void>(() => {});
 
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [frontDishId, setFrontDishId] = useState<string | null>(() => dishes[2]?.id ?? dishes[0]?.id ?? null);
+  const [frontDishId, setFrontDishId] = useState<string | null>(
+    () => dishes[2]?.id ?? dishes[0]?.id ?? null
+  );
   const [isPaused, setIsPaused] = useState(!autoPlay);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
@@ -66,14 +81,17 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
 
   useEffect(() => {
     hoveredIdRef.current = hoveredId;
+    syncLoopRef.current();
   }, [hoveredId]);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
+    syncLoopRef.current();
   }, [selectedId]);
 
   useEffect(() => {
     pausedRef.current = isPaused;
+    syncLoopRef.current();
   }, [isPaused]);
 
   useEffect(() => {
@@ -93,77 +111,19 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
 
   const hasDishes = dishes.length > 0;
 
-  // Smooth cinematic entrance & golden calligraphy trace when scrolled into view (never hides DOM at opacity:0)
-  useEffect(() => {
-    if (!hasDishes) return;
-    const root = rootRef.current;
-    const stage = beltStageRef.current;
-    if (!root || !stage) return;
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-
-    const animateIn = () => {
-      gsap.fromTo(
-        stage,
-        { y: 18, scale: 0.97 },
-        { y: 0, scale: 1, duration: 0.75, ease: 'power3.out', clearProps: 'transform' }
-      );
-      for (const path of calligraphyPathRefs.current) {
-        if (!path) continue;
-        const len = path.getTotalLength();
-        gsap.fromTo(
-          path,
-          { strokeDasharray: len, strokeDashoffset: len },
-          { strokeDashoffset: 0, duration: 1.25, ease: 'power2.inOut' }
-        );
+  const renderFrame = useCallback(
+    (phase: number, updateFront = true) => {
+      const slatPath = slatTrackRef.current;
+      if (slatPath) {
+        slatPath.style.strokeDashoffset = `${computeBeltDashOffset(phase, TRACK_PERIMETER).toFixed(2)}`;
       }
-    };
 
-    const rect = root.getBoundingClientRect();
-    if (rect.top < window.innerHeight * 0.96) {
-      animateIn();
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          animateIn();
-          observer.disconnect();
-        }
-      },
-      { threshold: 0.08 }
-    );
-    observer.observe(root);
-    return () => observer.disconnect();
-  }, [hasDishes]);
-
-  // Continuous 60fps closed-stadium belt slats & 4-plate orbit
-  useEffect(() => {
-    if (dishes.length === 0) return;
-    let rafId = 0;
-    let lastTime = performance.now();
-    let lastFrontId: string | null = null;
-
-    const renderFrame = (phase: number) => {
-      const slats = computeBeltSlats(
-        SLAT_COUNT,
-        phase,
-        STRAIGHT_LEN,
-        54,
-        186,
-        VIEW_W / 2,
-        VIEW_H / 2
-      );
-
-      for (let i = 0; i < slats.length; i++) {
-        const el = slatRefs.current[i];
-        const s = slats[i];
-        if (!el || !s) continue;
-        el.setAttribute(
-          'd',
-          `M ${s.x1.toFixed(1)} ${s.y1.toFixed(1)} Q ${s.cx.toFixed(1)} ${s.cy.toFixed(1)} ${s.x2.toFixed(1)} ${s.y2.toFixed(1)}`
-        );
+      const stageBox = stageBoxRef.current;
+      if (stageBox && stageBox.clientWidth > 0 && stageBox.clientHeight > 0) {
+        stageSizeRef.current.w = stageBox.clientWidth;
+        stageSizeRef.current.h = stageBox.clientHeight;
       }
+      const { w: stageW, h: stageH } = stageSizeRef.current;
 
       let bestFrontId: string | null = null;
       let bestScore = -Infinity;
@@ -182,18 +142,17 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
         );
 
         if (wrapper) {
+          const xPx = (pose.xPercent / 100) * stageW;
+          const yPx = (pose.yPercent / 100) * stageH;
           wrapper.dataset.front = pose.isFront ? 'true' : 'false';
-          wrapper.style.left = `${pose.xPercent.toFixed(3)}%`;
-          wrapper.style.top = `${pose.yPercent.toFixed(3)}%`;
           wrapper.style.zIndex = String(
             hoveredIdRef.current === dish.id || selectedIdRef.current === dish.id
               ? 60
               : pose.zIndex
           );
-          wrapper.style.transform = `translate3d(-50%, -50%, 0) scale(${pose.scale.toFixed(4)})`;
+          wrapper.style.transform = `translate3d(${xPx.toFixed(2)}px, ${yPx.toFixed(2)}px, 0) translate3d(-50%, -50%, 0) scale(${pose.scale.toFixed(4)})`;
         }
 
-        // Front-center spotlight dish (closest to bottom center x=50%, y>50%)
         const centerDist = Math.abs(pose.xPercent - 50);
         const frontScore = pose.yPercent - centerDist * 0.45;
         if (frontScore > bestScore) {
@@ -202,57 +161,183 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
         }
       }
 
-      if (bestFrontId && bestFrontId !== lastFrontId) {
-        lastFrontId = bestFrontId;
-        setFrontDishId(bestFrontId);
+      if (updateFront && bestFrontId) {
+        setFrontDishId((prev) => (prev === bestFrontId ? prev : bestFrontId));
+      }
+    },
+    [dishes]
+  );
+
+  // Track responsive stage pixel dimensions so GPU translate3d coordinates stay exact across resizes
+  useEffect(() => {
+    const stageBox = stageBoxRef.current;
+    if (!stageBox || !hasDishes) return;
+
+    const updateSize = () => {
+      const w = stageBox.clientWidth;
+      const h = stageBox.clientHeight;
+      if (w > 0 && h > 0) {
+        stageSizeRef.current = { w, h };
+        renderFrame(phaseRef.current, false);
       }
     };
 
-    renderFrame(phaseRef.current);
+    updateSize();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => updateSize());
+      ro.observe(stageBox);
+      return () => ro.disconnect();
+    }
+
+    window.addEventListener('resize', updateSize, { passive: true });
+    return () => window.removeEventListener('resize', updateSize);
+  }, [hasDishes, renderFrame]);
+
+  // Smooth cinematic entrance & golden calligraphy trace when scrolled into view (never hides DOM at opacity:0)
+  useEffect(() => {
+    if (!hasDishes) return;
+    const root = rootRef.current;
+    const stage = beltStageRef.current;
+    if (!root || !stage) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+    const animateIn = () => {
+      gsap.fromTo(
+        stage,
+        { y: 18, scale: 0.97 },
+        { y: 0, scale: 1, duration: 0.75, ease: 'power3.out', clearProps: 'transform' }
+      );
+      for (const path of calligraphyPathRefs.current) {
+        if (!path || typeof path.getTotalLength !== 'function') continue;
+        const len = path.getTotalLength();
+        if (!Number.isFinite(len) || len <= 0) continue;
+        gsap.fromTo(
+          path,
+          { strokeDasharray: len, strokeDashoffset: len },
+          { strokeDashoffset: 0, duration: 1.25, ease: 'power2.inOut' }
+        );
+      }
+    };
+
+    const rect = root.getBoundingClientRect();
+    if (rect.top < window.innerHeight * 0.96) {
+      animateIn();
+      return;
+    }
+
+    if (typeof IntersectionObserver === 'undefined') {
+      animateIn();
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          animateIn();
+          observer.disconnect();
+        }
+      },
+      { threshold: 0.02 }
+    );
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [hasDishes]);
+
+  // Continuous 60fps closed-stadium belt slats & 4-plate GPU orbit
+  useEffect(() => {
+    if (dishes.length === 0) return;
+
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const computeInViewNow = () => {
+      const root = rootRef.current;
+      if (!root) return true;
+      const rect = root.getBoundingClientRect();
+      return rect.bottom >= -140 && rect.top <= window.innerHeight + 140;
+    };
+
+    inViewRef.current = computeInViewNow();
+    renderFrame(phaseRef.current, true);
 
     if (reducedMotion) {
       return;
     }
 
-    let inView = true;
+    const shouldHoldNow = () =>
+      !inViewRef.current ||
+      document.hidden ||
+      pausedRef.current ||
+      pressingRef.current ||
+      hoveredIdRef.current !== null ||
+      selectedIdRef.current !== null;
+
+    const tick = (now: number) => {
+      if (shouldHoldNow()) {
+        rafId = 0;
+        return;
+      }
+
+      const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+
+      phaseRef.current = wrapUnit(phaseRef.current + dt * 0.044);
+      renderFrame(phaseRef.current, true);
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const syncLoop = () => {
+      if (shouldHoldNow()) {
+        if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return;
+      }
+      if (rafId === 0) {
+        lastTime = performance.now();
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    syncLoopRef.current = syncLoop;
+
     const root = rootRef.current;
     const observer =
       root && typeof IntersectionObserver !== 'undefined'
         ? new IntersectionObserver(
             (entries) => {
-              inView = entries.some((entry) => entry.isIntersecting);
+              inViewRef.current = entries.some((entry) => entry.isIntersecting) || computeInViewNow();
+              syncLoop();
             },
-            { threshold: 0.02 }
+            { threshold: 0, rootMargin: '140px 0px' }
           )
         : null;
     if (observer && root) {
       observer.observe(root);
     }
 
-    const tick = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTime) / 1000);
-      lastTime = now;
-
-      const shouldHold =
-        !inView ||
-        document.hidden ||
-        pausedRef.current ||
-        hoveredIdRef.current !== null ||
-        selectedIdRef.current !== null;
-      if (!shouldHold) {
-        phaseRef.current = wrapUnit(phaseRef.current + dt * 0.044);
-        renderFrame(phaseRef.current);
-      }
-
-      rafId = window.requestAnimationFrame(tick);
+    const onScrollOrVis = () => {
+      inViewRef.current = computeInViewNow();
+      syncLoop();
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    window.addEventListener('scroll', onScrollOrVis, { passive: true });
+    document.addEventListener('visibilitychange', onScrollOrVis);
+    syncLoop();
+
     return () => {
-      window.cancelAnimationFrame(rafId);
+      syncLoopRef.current = () => {};
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+      }
       observer?.disconnect();
+      window.removeEventListener('scroll', onScrollOrVis);
+      document.removeEventListener('visibilitychange', onScrollOrVis);
     };
-  }, [dishes, reducedMotion]);
+  }, [dishes, reducedMotion, renderFrame]);
 
   const selectedIndex = useMemo(
     () => (selectedId ? dishes.findIndex((d) => d.id === selectedId) : -1),
@@ -265,16 +350,34 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
     if (dishes.length === 0) return;
     const baseIdx = selectedIndex >= 0 ? selectedIndex : 0;
     const nextIdx = (baseIdx + dir + dishes.length) % dishes.length;
+    setHoveredId(null);
     setSelectedId(dishes[nextIdx].id);
   };
 
   const rotateToDish = (dishId: string) => {
+    pressingRef.current = false;
+    setHoveredId(null);
     setSelectedId((prev) => (prev === dishId ? null : dishId));
+    syncLoopRef.current();
+  };
+
+  const closeDetailCard = () => {
+    pressingRef.current = false;
+    setHoveredId(null);
+    setSelectedId(null);
+    syncLoopRef.current();
   };
 
   if (dishes.length === 0) {
     return null;
   }
+
+  const outerBezelId = `${svgUid}-beltOuterBezel`;
+  const blackBeltSurfaceId = `${svgUid}-blackBeltSurface`;
+  const brassRimId = `${svgUid}-brassRim`;
+  const centerIslandId = `${svgUid}-centerIslandSurface`;
+  const frontSpotlightId = `${svgUid}-frontSpotlightGlow`;
+  const beltTrackClipId = `${svgUid}-beltTrackClip`;
 
   return (
     <div ref={rootRef} data-testid="conveyor-belt-menu" className="w-full space-y-8">
@@ -334,17 +437,16 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
       {/* Interactive Black Conveyor Belt Stage */}
       <div
         ref={beltStageRef}
-        className="relative isolate w-full max-w-[1080px] mx-auto pt-7 pb-3 select-none"
+        className="relative isolate w-full max-w-[1080px] mx-auto pt-8 pb-3 select-none"
       >
-        <div className="relative w-full aspect-[1000/480]">
-          {/* Soft Ambient Stage Shadow & Warm Tandoor Rim Lighting */}
+        <div ref={stageBoxRef} className="relative w-full aspect-[1000/480]">
+          {/* Soft Ambient Stage Shadow & Warm Tandoor Rim Lighting (pure gradient, zero blur pass) */}
           <div
             aria-hidden="true"
-            className="absolute inset-x-[6%] top-[10%] bottom-[4%] rounded-full pointer-events-none"
+            className="absolute inset-x-[4%] top-[8%] bottom-[2%] rounded-full pointer-events-none"
             style={{
               background:
-                'radial-gradient(ellipse 68% 58% at 50% 60%, rgba(41, 27, 23, 0.22) 0%, rgba(179, 148, 85, 0.12) 48%, transparent 78%)',
-              filter: 'blur(18px)',
+                'radial-gradient(ellipse 68% 58% at 50% 60%, rgba(41, 27, 23, 0.24) 0%, rgba(179, 148, 85, 0.14) 44%, transparent 78%)',
             }}
           />
 
@@ -355,32 +457,32 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
             aria-hidden="true"
           >
             <defs>
-              <linearGradient id="beltOuterBezel" x1="0%" y1="0%" x2="0%" y2="100%">
+              <linearGradient id={outerBezelId} x1="0%" y1="0%" x2="0%" y2="100%">
                 <stop offset="0%" stopColor="#383432" />
                 <stop offset="48%" stopColor="#171514" />
                 <stop offset="100%" stopColor="#080707" />
               </linearGradient>
-              <linearGradient id="blackBeltSurface" x1="0%" y1="0%" x2="0%" y2="100%">
+              <linearGradient id={blackBeltSurfaceId} x1="0%" y1="0%" x2="0%" y2="100%">
                 <stop offset="0%" stopColor="#1D1B1A" />
                 <stop offset="50%" stopColor="#111010" />
                 <stop offset="100%" stopColor="#090808" />
               </linearGradient>
-              <linearGradient id="brassRim" x1="0%" y1="0%" x2="100%" y2="100%">
+              <linearGradient id={brassRimId} x1="0%" y1="0%" x2="100%" y2="100%">
                 <stop offset="0%" stopColor="#D7B874" />
                 <stop offset="50%" stopColor="#9D7D43" />
                 <stop offset="100%" stopColor="#E6C987" />
               </linearGradient>
-              <linearGradient id="centerIslandSurface" x1="0%" y1="0%" x2="0%" y2="100%">
+              <linearGradient id={centerIslandId} x1="0%" y1="0%" x2="0%" y2="100%">
                 <stop offset="0%" stopColor="#FFFDF8" />
                 <stop offset="55%" stopColor="#F6EEDC" />
                 <stop offset="100%" stopColor="#E8DAB9" />
               </linearGradient>
-              <radialGradient id="frontSpotlightGlow" cx="50%" cy="76%" r="48%">
+              <radialGradient id={frontSpotlightId} cx="50%" cy="76%" r="48%">
                 <stop offset="0%" stopColor="rgba(224, 159, 62, 0.18)" />
                 <stop offset="65%" stopColor="rgba(179, 148, 85, 0.05)" />
                 <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
               </radialGradient>
-              <clipPath id="beltTrackClip">
+              <clipPath id={beltTrackClipId}>
                 <rect x="92" y="52" width="816" height="376" rx="188" ry="188" />
               </clipPath>
             </defs>
@@ -405,8 +507,8 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
               height="388"
               rx="194"
               ry="194"
-              fill="url(#beltOuterBezel)"
-              stroke="url(#brassRim)"
+              fill={`url(#${outerBezelId})`}
+              stroke={`url(#${brassRimId})`}
               strokeWidth="2.5"
             />
 
@@ -418,26 +520,24 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
               height="368"
               rx="184"
               ry="184"
-              fill="url(#blackBeltSurface)"
+              fill={`url(#${blackBeltSurfaceId})`}
               stroke="#332F2D"
               strokeWidth="1.5"
             />
 
-            {/* Moving Curved Belt Slat Grooves (RAF-animated along closed stadium perimeter) */}
-            <g clipPath="url(#beltTrackClip)">
-              {Array.from({ length: SLAT_COUNT }).map((_, idx) => (
+            {/* Moving Belt Slat Grooves (single GPU-friendly closed stadium dashed track) */}
+            <g clipPath={`url(#${beltTrackClipId})`}>
+              <g transform="translate(0, 14.4) scale(1, 0.94)">
                 <path
-                  key={idx}
-                  ref={(el) => {
-                    slatRefs.current[idx] = el;
-                  }}
-                  d="M 0 0 Q 0 0 0 0"
+                  ref={slatTrackRef}
+                  d="M 290 119 L 710 119 A 121 121 0 0 1 710 361 L 290 361 A 121 121 0 0 1 290 119 Z"
                   fill="none"
-                  stroke="rgba(255, 248, 233, 0.11)"
-                  strokeWidth="1.65"
-                  strokeLinecap="round"
+                  stroke="rgba(255, 248, 233, 0.12)"
+                  strokeWidth="130"
+                  strokeDasharray={SLAT_DASH_ARRAY}
+                  strokeLinecap="butt"
                 />
-              ))}
+              </g>
               {/* Subtle warm front spotlight wash across the obsidian track */}
               <rect
                 x="96"
@@ -446,7 +546,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
                 height="368"
                 rx="184"
                 ry="184"
-                fill="url(#frontSpotlightGlow)"
+                fill={`url(#${frontSpotlightId})`}
               />
             </g>
 
@@ -471,7 +571,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
               height="98"
               rx="49"
               ry="49"
-              fill="url(#centerIslandSurface)"
+              fill={`url(#${centerIslandId})`}
               stroke="#B39455"
               strokeWidth="1.6"
             />
@@ -527,7 +627,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
             </span>
           </div>
 
-          {/* 4 Orbiting Mughlai Circular Dish Plates */}
+          {/* 4 Orbiting Mughlai Circular Dish Plates (pure GPU translate3d) */}
           {dishes.map((dish, idx) => {
             const theme = getDishRingTheme(dish.name);
             const isHighlighted = !highlightedIds || highlightedIds.has(dish.id);
@@ -545,67 +645,94 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
                 }}
                 data-testid={`belt-plate-${dish.id}`}
                 data-front="false"
-                className="group/plate absolute left-1/2 top-1/2 will-change-transform"
+                className="group/plate absolute left-0 top-0 will-change-transform"
                 style={{
-                  width: 'clamp(50px, 13.6vw, 152px)',
-                  height: 'clamp(50px, 13.6vw, 152px)',
+                  width: 'clamp(58px, 14.2vw, 152px)',
+                  height: 'clamp(58px, 14.2vw, 152px)',
                 }}
               >
-                {/* Floating Hover / Active Dish Callout (above top plates, below front plates so calligraphy island stays clear) */}
+                {/* Floating Hover / Active Dish Callout */}
                 <div
-                  className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-30 transition-all duration-200 group-data-[front=false]/plate:-top-9 sm:group-data-[front=false]/plate:-top-11 group-data-[front=true]/plate:-bottom-9 sm:group-data-[front=true]/plate:-bottom-11 ${
+                  className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-30 transition-[opacity,transform] duration-200 group-data-[front=false]/plate:-top-9 sm:group-data-[front=false]/plate:-top-11 group-data-[front=true]/plate:-bottom-9 sm:group-data-[front=true]/plate:-bottom-11 ${
                     showFloatingTag
                       ? 'opacity-100 translate-y-0 scale-100'
                       : 'opacity-0 translate-y-1.5 scale-95'
                   }`}
                 >
-                  <div className="flex items-center gap-2 px-3 py-1.5 bg-[#FFF8E9] border border-[#291B17]/15 shadow-md whitespace-nowrap">
+                  <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 bg-[#FFF8E9] border border-[#291B17]/15 shadow-md whitespace-nowrap max-w-[175px] sm:max-w-none">
                     <span
                       className="w-2 h-2 rounded-full shrink-0"
                       style={{ backgroundColor: theme.dot }}
                       aria-hidden="true"
                     />
-                    <span className="text-[11px] sm:text-xs font-semibold text-[#291B17]">
+                    <span className="text-[10.5px] sm:text-xs font-semibold text-[#291B17] truncate">
                       {dish.name}
                     </span>
-                    <span className="text-[11px] sm:text-xs font-mono font-semibold text-[#641D26] tabular-nums">
+                    <span className="text-[10.5px] sm:text-xs font-mono font-semibold text-[#641D26] tabular-nums shrink-0">
                       ₹{dish.price.toFixed(0)}
                     </span>
                   </div>
                 </div>
 
-                {/* Rising Translucent Steam Wisps on Front / Active Dish */}
+                {/* Subtle Warm Steam Accent on Front / Active Dish */}
                 {!reducedMotion && isHighlighted && (
                   <div
                     aria-hidden="true"
-                    className={`pointer-events-none absolute -top-4 inset-x-4 h-7 flex justify-center gap-2 transition-opacity duration-300 ${
+                    className={`pointer-events-none absolute -top-3.5 inset-x-4 h-6 flex justify-center gap-2 transition-opacity duration-300 ${
                       isHovered || isSelected || frontDishId === dish.id
-                        ? 'opacity-70'
-                        : 'opacity-25'
+                        ? 'opacity-65'
+                        : 'opacity-20'
                     }`}
                   >
-                    <span className="w-1 h-4 rounded-full bg-gradient-to-t from-white/50 to-transparent blur-[1px] animate-pulse" />
-                    <span className="w-1 h-5 rounded-full bg-gradient-to-t from-amber-100/60 to-transparent blur-[1px] animate-pulse delay-150" />
+                    <span className="w-1 h-4 rounded-full bg-gradient-to-t from-white/50 to-transparent" />
+                    <span className="w-1 h-5 rounded-full bg-gradient-to-t from-amber-100/60 to-transparent" />
                   </div>
                 )}
 
                 <button
                   type="button"
                   onClick={() => rotateToDish(dish.id)}
-                  onMouseEnter={() => setHoveredId(dish.id)}
-                  onMouseLeave={() => setHoveredId((prev) => (prev === dish.id ? null : prev))}
+                  onPointerDown={() => {
+                    pressingRef.current = true;
+                    syncLoopRef.current();
+                  }}
+                  onPointerUp={() => {
+                    pressingRef.current = false;
+                    syncLoopRef.current();
+                  }}
+                  onPointerCancel={() => {
+                    pressingRef.current = false;
+                    syncLoopRef.current();
+                  }}
+                  onPointerEnter={(e) => {
+                    if (e.pointerType === 'mouse') {
+                      setHoveredId(dish.id);
+                    }
+                  }}
+                  onPointerLeave={(e) => {
+                    pressingRef.current = false;
+                    if (e.pointerType === 'mouse') {
+                      setHoveredId((prev) => (prev === dish.id ? null : prev));
+                    } else {
+                      syncLoopRef.current();
+                    }
+                  }}
                   onFocus={() => setHoveredId(dish.id)}
-                  onBlur={() => setHoveredId((prev) => (prev === dish.id ? null : prev))}
+                  onBlur={() => {
+                    pressingRef.current = false;
+                    setHoveredId((prev) => (prev === dish.id ? null : prev));
+                  }}
                   aria-label={`Inspect ${dish.name}, ₹${dish.price.toFixed(0)}`}
                   aria-pressed={isSelected}
-                  className={`group relative w-full h-full rounded-full p-[5px] sm:p-[7px] transition-all duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B39455] ${
+                  className={`group relative w-full h-full rounded-full p-[5px] sm:p-[7px] transition-[box-shadow,opacity,transform] duration-200 cursor-pointer touch-manipulation focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B39455] ${
                     !isHighlighted ? 'opacity-35 grayscale-[45%]' : 'opacity-100'
                   } ${isSelected || isHovered ? 'scale-[1.07]' : 'hover:scale-[1.05]'}`}
                   style={{
                     background: '#171514',
-                    boxShadow: isSelected || isHovered
-                      ? `0 16px 28px rgba(0, 0, 0, 0.58), 0 0 0 2.5px ${theme.ring}, 0 0 22px ${theme.glow}`
-                      : `0 12px 22px rgba(0, 0, 0, 0.52), 0 0 0 2px ${theme.ring}`,
+                    boxShadow:
+                      isSelected || isHovered
+                        ? `0 16px 28px rgba(0, 0, 0, 0.58), 0 0 0 2.5px ${theme.ring}, 0 0 22px ${theme.glow}`
+                        : `0 12px 22px rgba(0, 0, 0, 0.52), 0 0 0 2px ${theme.ring}`,
                   }}
                 >
                   {/* Porcelain / Cream Inner Dish Plate Rim */}
@@ -623,7 +750,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
                         }
                         className={`w-full h-full rounded-full object-cover ${
                           isKormaCrop ? 'object-[50%_58%]' : 'object-center'
-                        } transition-transform duration-500 group-hover:scale-105`}
+                        } transition-transform duration-300 group-hover:scale-105`}
                       />
                     ) : (
                       <span className="w-full h-full rounded-full bg-[#F6EEDC] flex items-center justify-center text-[11px] font-serif text-[#291B17] p-2 text-center">
@@ -648,7 +775,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
         {/* Bottom Quiet Instruction + Quick Plate Selector */}
         <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-[#291B17]/10 pt-4">
           <p className="text-xs text-[#291B17]/70">
-            Click any plate on the black belt to inspect its ingredients, story, and pricing.
+            Tap or click any plate on the black belt to inspect its ingredients, story, and pricing.
           </p>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -681,7 +808,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
         </div>
       </div>
 
-      {/* Expanded Dish Showcase Card (Photo 3 behavior) */}
+      {/* Expanded Dish Showcase Card */}
       {selectedDish && (
         <div
           data-testid="belt-detail-card"
@@ -729,7 +856,7 @@ export const ConveyorBeltMenu: React.FC<ConveyorBeltMenuProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSelectedId(null)}
+                  onClick={closeDetailCard}
                   aria-label="Close dish detail card"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#291B17]/70 hover:text-[#641D26] transition-colors cursor-pointer"
                 >

@@ -12,6 +12,7 @@ import type {
   AdminOverviewStats,
   AdminReview,
   CustomerTier,
+  DateSlotAvailability,
   DiningMode,
   GalleryCategory,
   MenuCategory,
@@ -20,12 +21,17 @@ import type {
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
+  PublicBookingStatus,
   PublicSiteConfig,
   Reservation,
   ReservationStatus,
   RestaurantSettings,
   ReviewStatus,
 } from '../types/restaurant.ts';
+import {
+  canAccommodateParty,
+  computeDateSlotAvailability,
+} from '../utils/reservationAvailability.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -41,6 +47,10 @@ declare global {
 function createConnection(): DatabaseSync {
   const db = new DatabaseSync(DB_PATH);
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA temp_store = MEMORY;');
+  db.exec('PRAGMA cache_size = -16000;');
   db.exec('PRAGMA foreign_keys = ON;');
   initializeSchema(db);
   seedDatabaseIfEmpty(db);
@@ -540,6 +550,104 @@ export function getRestaurantSettings(): RestaurantSettings {
   };
 }
 
+export class ReservationConflictError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 409) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+export function getSlotAvailabilityForDate(date: string): DateSlotAvailability {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT reservation_time, guest_count, status
+       FROM reservations
+       WHERE reservation_date = ? AND status IN ('pending', 'confirmed')`
+    )
+    .all(date) as Array<{
+    reservation_time: string;
+    guest_count: number;
+    status: ReservationStatus;
+  }>;
+  return computeDateSlotAvailability(date, rows);
+}
+
+function mapReservationRow(r: Record<string, unknown>): Reservation {
+  return {
+    id: String(r.id),
+    confirmation_code: String(r.confirmation_code),
+    customer_name: String(r.customer_name),
+    phone: String(r.phone),
+    email: r.email ? String(r.email) : null,
+    reservation_date: String(r.reservation_date),
+    reservation_time: String(r.reservation_time),
+    guest_count: Number(r.guest_count),
+    special_requests: r.special_requests ? String(r.special_requests) : null,
+    status: String(r.status) as ReservationStatus,
+    created_at: String(r.created_at),
+  };
+}
+
+export function getReservationById(id: string): Reservation | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM reservations WHERE id = ? LIMIT 1').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapReservationRow(row) : null;
+}
+
+export function getPublicBookingStatusByCode(confirmationCode: string): PublicBookingStatus | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT confirmation_code, status, reservation_date, reservation_time, guest_count
+       FROM reservations
+       WHERE UPPER(confirmation_code) = UPPER(?)
+       LIMIT 1`
+    )
+    .get(confirmationCode.trim()) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    confirmation_code: String(row.confirmation_code),
+    status: String(row.status) as ReservationStatus,
+    reservation_date: String(row.reservation_date),
+    reservation_time: String(row.reservation_time),
+    guest_count: Number(row.guest_count),
+  };
+}
+
+export function verifyPublicBookingLookup(
+  confirmationCode: string,
+  phone: string
+): PublicBookingStatus | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT confirmation_code, phone, status, reservation_date, reservation_time, guest_count
+       FROM reservations
+       WHERE UPPER(confirmation_code) = UPPER(?)
+       LIMIT 1`
+    )
+    .get(confirmationCode.trim()) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const providedDigits = phone.replace(/\D/g, '');
+  const storedDigits = String(row.phone || '').replace(/\D/g, '');
+  if (!providedDigits || providedDigits.length < 4 || !storedDigits.endsWith(providedDigits.slice(-4))) {
+    return null;
+  }
+
+  return {
+    confirmation_code: String(row.confirmation_code),
+    status: String(row.status) as ReservationStatus,
+    reservation_date: String(row.reservation_date),
+    reservation_time: String(row.reservation_time),
+    guest_count: Number(row.guest_count),
+  };
+}
+
 export function createReservation(input: {
   customer_name: string;
   phone: string;
@@ -548,42 +656,92 @@ export function createReservation(input: {
   reservation_time: string;
   guest_count: number;
   special_requests: string | null;
-}) {
+}): Reservation {
   const db = getDb();
   const id = crypto.randomUUID();
-  const confirmationCode = `AH-${crypto.randomInt(1000, 9999)}`;
-  db.prepare(
-    `INSERT INTO reservations (
-      id, confirmation_code, customer_name, phone, email,
-      reservation_date, reservation_time, guest_count, special_requests, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
-  ).run(
-    id,
-    confirmationCode,
-    input.customer_name,
-    input.phone,
-    input.email,
-    input.reservation_date,
-    input.reservation_time,
-    input.guest_count,
-    input.special_requests
-  );
+  let inserted: Reservation | null = null;
 
-  findOrCreateCustomer({
-    name: input.customer_name,
-    phone: input.phone,
-    email: input.email || '',
-    notes: input.special_requests ? `Reservation note: ${input.special_requests}` : '',
-  });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const slotRows = db
+      .prepare(
+        `SELECT reservation_time, guest_count, status
+         FROM reservations
+         WHERE reservation_date = ? AND reservation_time = ? AND status IN ('pending', 'confirmed')`
+      )
+      .all(input.reservation_date, input.reservation_time) as Array<{
+      reservation_time: string;
+      guest_count: number;
+      status: ReservationStatus;
+    }>;
 
-  return {
-    id,
-    confirmation_code: confirmationCode,
-    status: 'pending' as ReservationStatus,
-    reservation_date: input.reservation_date,
-    reservation_time: input.reservation_time,
-    guest_count: input.guest_count,
-  };
+    const dateAvailability = computeDateSlotAvailability(input.reservation_date, slotRows);
+    const check = canAccommodateParty(
+      dateAvailability.slots[input.reservation_time],
+      input.guest_count
+    );
+    if (!check.ok) {
+      throw new ReservationConflictError(
+        check.reason || 'Selected time slot does not have enough seats available.',
+        409
+      );
+    }
+
+    let confirmationCode = '';
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const candidate = `AH-${crypto.randomInt(1000, 9999)}`;
+      const exists = db
+        .prepare('SELECT id FROM reservations WHERE confirmation_code = ? LIMIT 1')
+        .get(candidate);
+      if (!exists) {
+        confirmationCode = candidate;
+        break;
+      }
+    }
+    if (!confirmationCode) {
+      confirmationCode = `AH-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    }
+
+    db.prepare(
+      `INSERT INTO reservations (
+        id, confirmation_code, customer_name, phone, email,
+        reservation_date, reservation_time, guest_count, special_requests, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
+    ).run(
+      id,
+      confirmationCode,
+      input.customer_name,
+      input.phone,
+      input.email,
+      input.reservation_date,
+      input.reservation_time,
+      input.guest_count,
+      input.special_requests
+    );
+
+    findOrCreateCustomer({
+      name: input.customer_name,
+      phone: input.phone,
+      email: input.email || '',
+      notes: input.special_requests ? `Reservation note: ${input.special_requests}` : '',
+    });
+
+    const row = db.prepare('SELECT * FROM reservations WHERE id = ? LIMIT 1').get(id) as Record<
+      string,
+      unknown
+    >;
+    inserted = mapReservationRow(row);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback errors if already closed
+    }
+    throw err;
+  }
+
+  return inserted;
 }
 
 export function listReservationsAdmin(filters: {

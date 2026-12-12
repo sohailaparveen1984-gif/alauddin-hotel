@@ -208,3 +208,20 @@ export function computeBeltSlats(
 
   return segments;
 }
+
+/**
+ * Computes closed stadium centerline perimeter and continuous strokeDashoffset for belt slats.
+ */
+export function computeStadiumPerimeter(straightLen = 420, radius = 121): number {
+  const L = Math.max(0, straightLen);
+  const R = Math.max(1, radius);
+  return 2 * L + 2 * Math.PI * R;
+}
+
+export function computeBeltDashOffset(
+  phase: number,
+  perimeter: number
+): number {
+  const u = wrapUnit(phase);
+  return -(u * Math.max(1, perimeter));
+}

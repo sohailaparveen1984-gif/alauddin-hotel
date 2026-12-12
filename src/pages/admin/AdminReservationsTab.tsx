@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Pencil, Trash2, X, XCircle } from 'lucide-react';
 import { api } from '../../lib/api';
+import { useReservationRealtime } from '../../hooks/useReservationRealtime';
 import type { Reservation, ReservationStatus } from '../../types/restaurant';
 
 interface AdminReservationsTabProps {
@@ -75,6 +76,33 @@ export const AdminReservationsTab: React.FC<AdminReservationsTabProps> = ({
   useEffect(() => {
     void loadReservations();
   }, [loadReservations]);
+
+  useReservationRealtime({
+    adminToken: token,
+    onReservationCreated: useCallback(
+      (created: Reservation) => {
+        onNotify(`New reservation ${created.confirmation_code} from ${created.customer_name}.`);
+        void loadReservations();
+        void onRefreshOverview();
+      },
+      [loadReservations, onNotify, onRefreshOverview]
+    ),
+    onReservationUpdated: useCallback(
+      (updated: Reservation) => {
+        setItems((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+        void onRefreshOverview();
+      },
+      [onRefreshOverview]
+    ),
+    onReservationDeleted: useCallback(
+      ({ id }) => {
+        setItems((prev) => prev.filter((row) => row.id !== id));
+        void loadReservations();
+        void onRefreshOverview();
+      },
+      [loadReservations, onRefreshOverview]
+    ),
+  });
 
   const handleStatusChange = async (res: Reservation, nextStatus: ReservationStatus) => {
     try {
