@@ -1,4 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import { ensureBackendMode, getBackendMode } from '../lib/backendMode';
+import {
+  LOCAL_REALTIME_EVENT,
+  netlifyFallbackApi,
+  REALTIME_CHANNEL_NAME,
+} from '../lib/netlifyFallbackStore';
 import type {
   DateSlotAvailability,
   PublicBookingStatus,
@@ -47,6 +53,103 @@ export function useReservationRealtime(options: UseReservationRealtimeOptions) {
     let initialTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let broadcastChannel: BroadcastChannel | null = null;
+    let cleanupStaticListeners: (() => void) | null = null;
+
+    const dispatchRealtimeMessage = (msg: RealtimeServerMessage) => {
+      if (!msg || typeof msg.type !== 'string') return;
+      const cb = callbacksRef.current;
+      switch (msg.type) {
+        case 'slot:availability':
+          if (!dateRef.current || msg.availability.date === dateRef.current) {
+            cb.onAvailability?.(msg.availability);
+          }
+          break;
+        case 'booking:status':
+          cb.onBookingStatus?.(msg.booking);
+          break;
+        case 'booking:deleted':
+          cb.onBookingDeleted?.(msg.confirmation_code);
+          break;
+        case 'reservation:created':
+          cb.onReservationCreated?.(msg.reservation);
+          break;
+        case 'reservation:updated':
+          cb.onReservationUpdated?.(msg.reservation);
+          break;
+        case 'reservation:deleted':
+          cb.onReservationDeleted?.({
+            id: msg.id,
+            confirmation_code: msg.confirmation_code,
+            reservation_date: msg.reservation_date,
+          });
+          break;
+        default:
+          break;
+      }
+    };
+
+    const setupStaticRealtime = () => {
+      if (closedByEffect) return;
+      setConnected(true);
+
+      if (dateRef.current) {
+        try {
+          const avail = netlifyFallbackApi.getReservationAvailability(dateRef.current);
+          callbacksRef.current.onAvailability?.(avail);
+        } catch {
+          // ignore invalid date
+        }
+      }
+
+      const onLocalEvent = (event: Event) => {
+        const custom = event as CustomEvent<RealtimeServerMessage>;
+        if (custom?.detail) {
+          dispatchRealtimeMessage(custom.detail);
+        }
+      };
+
+      const onStorage = (event: StorageEvent) => {
+        if (event.key !== 'alauddin_netlify_store_v1') return;
+        if (dateRef.current) {
+          try {
+            const avail = netlifyFallbackApi.getReservationAvailability(dateRef.current);
+            callbacksRef.current.onAvailability?.(avail);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      window.addEventListener(LOCAL_REALTIME_EVENT, onLocalEvent);
+      window.addEventListener('storage', onStorage);
+
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          broadcastChannel = new BroadcastChannel(REALTIME_CHANNEL_NAME);
+          broadcastChannel.onmessage = (event: MessageEvent<RealtimeServerMessage>) => {
+            if (event?.data) {
+              dispatchRealtimeMessage(event.data);
+            }
+          };
+        } catch {
+          broadcastChannel = null;
+        }
+      }
+
+      cleanupStaticListeners = () => {
+        window.removeEventListener(LOCAL_REALTIME_EVENT, onLocalEvent);
+        window.removeEventListener('storage', onStorage);
+        if (broadcastChannel) {
+          try {
+            broadcastChannel.close();
+          } catch {
+            // ignore
+          }
+          broadcastChannel = null;
+        }
+      };
+    };
 
     const sendSubscriptions = (ws: WebSocket) => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -67,7 +170,7 @@ export function useReservationRealtime(options: UseReservationRealtimeOptions) {
       }
     };
 
-    const connect = () => {
+    const connectWebSocket = () => {
       if (closedByEffect) return;
       const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${wsProtocol}//${window.location.host}/ws/reservations`;
@@ -100,34 +203,7 @@ export function useReservationRealtime(options: UseReservationRealtimeOptions) {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(String(event.data)) as RealtimeServerMessage;
-          if (!msg || typeof msg.type !== 'string') return;
-          const cb = callbacksRef.current;
-          switch (msg.type) {
-            case 'slot:availability':
-              cb.onAvailability?.(msg.availability);
-              break;
-            case 'booking:status':
-              cb.onBookingStatus?.(msg.booking);
-              break;
-            case 'booking:deleted':
-              cb.onBookingDeleted?.(msg.confirmation_code);
-              break;
-            case 'reservation:created':
-              cb.onReservationCreated?.(msg.reservation);
-              break;
-            case 'reservation:updated':
-              cb.onReservationUpdated?.(msg.reservation);
-              break;
-            case 'reservation:deleted':
-              cb.onReservationDeleted?.({
-                id: msg.id,
-                confirmation_code: msg.confirmation_code,
-                reservation_date: msg.reservation_date,
-              });
-              break;
-            default:
-              break;
-          }
+          dispatchRealtimeMessage(msg);
         } catch {
           // ignore malformed frames
         }
@@ -153,11 +229,20 @@ export function useReservationRealtime(options: UseReservationRealtimeOptions) {
       if (closedByEffect) return;
       const delay = Math.min(10_000, 500 * Math.pow(2, reconnectAttempt));
       reconnectAttempt += 1;
-      reconnectTimer = setTimeout(connect, delay);
+      reconnectTimer = setTimeout(connectWebSocket, delay);
     };
 
-    // Micro-defer avoids StrictMode synchronous mount->unmount closing a CONNECTING socket
-    initialTimer = setTimeout(connect, 0);
+    // Detect whether a real Node/Express server or static Netlify CDN is serving the app
+    initialTimer = setTimeout(() => {
+      void ensureBackendMode().then((mode) => {
+        if (closedByEffect) return;
+        if (mode === 'static') {
+          setupStaticRealtime();
+        } else {
+          connectWebSocket();
+        }
+      });
+    }, 0);
 
     return () => {
       closedByEffect = true;
@@ -165,6 +250,7 @@ export function useReservationRealtime(options: UseReservationRealtimeOptions) {
       if (initialTimer) clearTimeout(initialTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (cleanupStaticListeners) cleanupStaticListeners();
       const ws = wsRef.current;
       wsRef.current = null;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -179,8 +265,19 @@ export function useReservationRealtime(options: UseReservationRealtimeOptions) {
 
   // Re-subscribe dynamically when selected date changes
   useEffect(() => {
+    if (!date) return;
+    if (getBackendMode() === 'static') {
+      try {
+        callbacksRef.current.onAvailability?.(
+          netlifyFallbackApi.getReservationAvailability(date)
+        );
+      } catch {
+        // ignore invalid date
+      }
+      return;
+    }
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN && date) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'subscribe:date', date }));
     }
   }, [date]);

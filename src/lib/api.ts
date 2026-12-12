@@ -1,3 +1,5 @@
+import { ensureBackendMode, isJsonContentType, markStaticMode } from './backendMode';
+import { netlifyFallbackApi } from './netlifyFallbackStore';
 import type {
   AdminActivityLog,
   AdminCustomer,
@@ -30,31 +32,74 @@ export interface AuthStatusResponse {
   hasRecoveryKey: boolean;
 }
 
-async function parseJson<T>(res: Response): Promise<T> {
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg =
-      typeof (data as { error?: string }).error === 'string'
-        ? (data as { error: string }).error
-        : `Request failed (${res.status})`;
-    throw new Error(msg);
-  }
-  return data as T;
-}
-
 function authHeaders(token: string | null): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+async function callApi<T>(
+  requestFn: () => Promise<Response>,
+  fallbackFn: () => T | Promise<T>
+): Promise<T> {
+  const mode = await ensureBackendMode();
+  if (mode === 'static') {
+    return await fallbackFn();
+  }
+
+  let res: Response;
+  try {
+    res = await requestFn();
+  } catch {
+    markStaticMode();
+    return await fallbackFn();
+  }
+
+  if (!isJsonContentType(res)) {
+    markStaticMode();
+    return await fallbackFn();
+  }
+
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    staticMode?: boolean;
+  };
+
+  if (data && data.staticMode === true) {
+    markStaticMode();
+    return await fallbackFn();
+  }
+
+  // Express always returns `{ error: string }` for legitimate application errors (400/401/404/409).
+  // A bare 404/405/501 without `data.error` indicates a static CDN or missing API route.
+  if (
+    (res.status === 404 || res.status === 405 || res.status === 501) &&
+    typeof data?.error !== 'string'
+  ) {
+    markStaticMode();
+    return await fallbackFn();
+  }
+
+  if (!res.ok) {
+    const msg =
+      typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+
+  return data as T;
+}
+
 export const api = {
   async getSettings(): Promise<RestaurantSettings> {
-    const res = await fetch('/api/settings');
-    return parseJson<RestaurantSettings>(res);
+    return callApi(
+      () => fetch('/api/settings'),
+      () => netlifyFallbackApi.getSettings()
+    );
   },
 
   async getPublicConfig(): Promise<PublicSiteConfig> {
-    const res = await fetch('/api/public-config');
-    return parseJson<PublicSiteConfig>(res);
+    return callApi(
+      () => fetch('/api/public-config'),
+      () => netlifyFallbackApi.getPublicConfig()
+    );
   },
 
   async getPublicMenu(categoryId?: string): Promise<{
@@ -62,18 +107,24 @@ export const api = {
     items: MenuItem[];
   }> {
     const query = categoryId ? `?category=${encodeURIComponent(categoryId)}` : '';
-    const res = await fetch(`/api/menu${query}`);
-    return parseJson(res);
+    return callApi(
+      () => fetch(`/api/menu${query}`),
+      () => netlifyFallbackApi.getPublicMenu(categoryId)
+    );
   },
 
   async getPublicGallery(): Promise<AdminGalleryItem[]> {
-    const res = await fetch('/api/gallery');
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/gallery'),
+      () => netlifyFallbackApi.getPublicGallery()
+    );
   },
 
   async getPublicReviews(): Promise<AdminReview[]> {
-    const res = await fetch('/api/reviews');
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/reviews'),
+      () => netlifyFallbackApi.getPublicReviews()
+    );
   },
 
   async submitReview(payload: {
@@ -83,12 +134,15 @@ export const api = {
     comment: string;
     website?: string;
   }): Promise<{ review: AdminReview }> {
-    const res = await fetch('/api/reviews', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/reviews', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.submitReview(payload)
+    );
   },
 
   async validateOfferCode(
@@ -101,12 +155,15 @@ export const api = {
     discountPercent: number;
     discountAmount: number;
   }> {
-    const res = await fetch('/api/offers/validate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, subtotal }),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/offers/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code, subtotal }),
+        }),
+      () => netlifyFallbackApi.validateOfferCode(code, subtotal)
+    );
   },
 
   async submitPublicOrder(payload: {
@@ -120,20 +177,25 @@ export const api = {
     items: Array<{ menu_item_id: string; quantity: number }>;
     website?: string;
   }): Promise<{ order: AdminOrder }> {
-    const res = await fetch('/api/orders', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.submitPublicOrder(payload)
+    );
   },
 
   async getReservationAvailability(date: string): Promise<DateSlotAvailability> {
-    const res = await fetch(
-      `/api/reservations/availability?date=${encodeURIComponent(date)}`,
-      { cache: 'no-store' }
+    return callApi(
+      () =>
+        fetch(`/api/reservations/availability?date=${encodeURIComponent(date)}`, {
+          cache: 'no-store',
+        }),
+      () => netlifyFallbackApi.getReservationAvailability(date)
     );
-    return parseJson<DateSlotAvailability>(res);
   },
 
   async checkBookingStatus(
@@ -141,10 +203,13 @@ export const api = {
     phone: string
   ): Promise<{ booking: PublicBookingStatus }> {
     const sp = new URLSearchParams({ code, phone });
-    const res = await fetch(`/api/reservations/status?${sp.toString()}`, {
-      cache: 'no-store',
-    });
-    return parseJson<{ booking: PublicBookingStatus }>(res);
+    return callApi(
+      () =>
+        fetch(`/api/reservations/status?${sp.toString()}`, {
+          cache: 'no-store',
+        }),
+      () => netlifyFallbackApi.checkBookingStatus(code, phone)
+    );
   },
 
   async submitReservation(payload: {
@@ -167,57 +232,78 @@ export const api = {
     };
     watchToken?: string;
   }> {
-    const res = await fetch('/api/reservations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/reservations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.submitReservation(payload)
+    );
   },
 
   // Auth
   async getAuthStatus(): Promise<AuthStatusResponse> {
-    const res = await fetch('/api/auth/status');
-    return parseJson<AuthStatusResponse>(res);
+    return callApi(
+      () => fetch('/api/auth/status'),
+      () => netlifyFallbackApi.getAuthStatus()
+    );
   },
 
   async setupAdmin(email: string, password: string): Promise<AdminSession> {
-    const res = await fetch('/api/auth/setup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    return parseJson<AdminSession>(res);
+    return callApi(
+      () =>
+        fetch('/api/auth/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        }),
+      () => netlifyFallbackApi.loginAdmin(email, password)
+    );
   },
 
   async loginAdmin(email: string, password: string): Promise<AdminSession> {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    return parseJson<AdminSession>(res);
+    return callApi(
+      () =>
+        fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        }),
+      () => netlifyFallbackApi.loginAdmin(email, password)
+    );
   },
 
   async deskLogin(name: string, password: string): Promise<AdminSession> {
-    const res = await fetch('/api/auth/desk-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, password }),
-    });
-    return parseJson<AdminSession>(res);
+    return callApi(
+      () =>
+        fetch('/api/auth/desk-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, password }),
+        }),
+      () => netlifyFallbackApi.deskLogin(name, password)
+    );
   },
 
   async recoverAdminPassword(
     recoveryKey: string,
     newPassword: string
   ): Promise<{ ok: boolean; message: string }> {
-    const res = await fetch('/api/auth/recover', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recoveryKey, newPassword }),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/auth/recover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recoveryKey, newPassword }),
+        }),
+      () => {
+        throw new Error(
+          'Server recovery key is only available when connected to the Node server.'
+        );
+      }
+    );
   },
 
   async changeAdminPassword(
@@ -225,44 +311,61 @@ export const api = {
     currentPassword: string,
     newPassword: string
   ): Promise<{ ok: boolean }> {
-    const res = await fetch('/api/auth/change-password', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify({ currentPassword, newPassword }),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/auth/change-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify({ currentPassword, newPassword }),
+        }),
+      () => netlifyFallbackApi.changeAdminPassword(token, currentPassword, newPassword)
+    );
   },
 
-  async checkSession(token: string): Promise<{ admin: AdminSession['admin']; expiresAt: number }> {
-    const res = await fetch('/api/auth/me', {
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+  async checkSession(
+    token: string
+  ): Promise<{ admin: AdminSession['admin']; expiresAt: number }> {
+    return callApi(
+      () =>
+        fetch('/api/auth/me', {
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.checkSession(token)
+    );
   },
 
   async logoutAdmin(token: string): Promise<{ ok: boolean }> {
-    const res = await fetch('/api/auth/logout', {
-      method: 'POST',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.logoutAdmin(token)
+    );
   },
 
   // Admin Overview & Activity
   async getAdminOverview(token: string): Promise<AdminOverviewStats> {
-    const res = await fetch('/api/admin/overview', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/overview', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminOverview(token)
+    );
   },
 
   async getAdminActivity(token: string): Promise<AdminActivityLog[]> {
-    const res = await fetch('/api/admin/activity', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/activity', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminActivity(token)
+    );
   },
 
   // Admin Orders
   async getAdminOrders(token: string): Promise<AdminOrder[]> {
-    const res = await fetch('/api/admin/orders', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/orders', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminOrders(token)
+    );
   },
 
   async createAdminOrder(
@@ -278,12 +381,15 @@ export const api = {
       items: Array<{ menuItemId: string; quantity: number }>;
     }
   ): Promise<AdminOrder> {
-    const res = await fetch('/api/admin/orders', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.createAdminOrder(token, payload)
+    );
   },
 
   async updateAdminOrder(
@@ -291,26 +397,34 @@ export const api = {
     id: string,
     patch: { status?: OrderStatus; paymentStatus?: PaymentStatus }
   ): Promise<AdminOrder> {
-    const res = await fetch(`/api/admin/orders/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(patch),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/orders/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(patch),
+        }),
+      () => netlifyFallbackApi.updateAdminOrder(token, id, patch)
+    );
   },
 
   async deleteAdminOrder(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/orders/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/orders/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteAdminOrder(token, id)
+    );
   },
 
   // Admin Customers
   async getAdminCustomers(token: string): Promise<AdminCustomer[]> {
-    const res = await fetch('/api/admin/customers', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/customers', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminCustomers(token)
+    );
   },
 
   async createAdminCustomer(
@@ -323,12 +437,15 @@ export const api = {
       notes: string;
     }
   ): Promise<AdminCustomer> {
-    const res = await fetch('/api/admin/customers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/customers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.createAdminCustomer(token, payload)
+    );
   },
 
   async updateAdminCustomer(
@@ -342,38 +459,49 @@ export const api = {
       notes: string;
     }
   ): Promise<AdminCustomer> {
-    const res = await fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateAdminCustomer(token, id, payload)
+    );
   },
 
   async deleteAdminCustomer(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteAdminCustomer(token, id)
+    );
   },
 
   // Admin Offers
   async getAdminOffers(token: string): Promise<AdminOffer[]> {
-    const res = await fetch('/api/admin/offers', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/offers', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminOffers(token)
+    );
   },
 
   async createAdminOffer(
     token: string,
     payload: Omit<AdminOffer, 'id' | 'usageCount'>
   ): Promise<AdminOffer> {
-    const res = await fetch('/api/admin/offers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/offers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.createAdminOffer(token, payload)
+    );
   },
 
   async updateAdminOffer(
@@ -381,38 +509,49 @@ export const api = {
     id: string,
     payload: Partial<Omit<AdminOffer, 'id' | 'usageCount'>>
   ): Promise<AdminOffer> {
-    const res = await fetch(`/api/admin/offers/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/offers/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateAdminOffer(token, id, payload)
+    );
   },
 
   async deleteAdminOffer(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/offers/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/offers/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteAdminOffer(token, id)
+    );
   },
 
   // Admin Gallery
   async getAdminGallery(token: string): Promise<AdminGalleryItem[]> {
-    const res = await fetch('/api/admin/gallery', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/gallery', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminGallery(token)
+    );
   },
 
   async createAdminGalleryItem(
     token: string,
     payload: Omit<AdminGalleryItem, 'id' | 'addedAt'>
   ): Promise<AdminGalleryItem> {
-    const res = await fetch('/api/admin/gallery', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/gallery', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.createAdminGalleryItem(token, payload)
+    );
   },
 
   async updateAdminGalleryItem(
@@ -420,26 +559,34 @@ export const api = {
     id: string,
     payload: Partial<Omit<AdminGalleryItem, 'id' | 'addedAt'>>
   ): Promise<AdminGalleryItem> {
-    const res = await fetch(`/api/admin/gallery/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/gallery/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateAdminGalleryItem(token, id, payload)
+    );
   },
 
   async deleteAdminGalleryItem(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/gallery/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/gallery/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteAdminGalleryItem(token, id)
+    );
   },
 
   // Admin Reviews
   async getAdminReviews(token: string): Promise<AdminReview[]> {
-    const res = await fetch('/api/admin/reviews', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/reviews', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminReviews(token)
+    );
   },
 
   async updateAdminReview(
@@ -447,56 +594,72 @@ export const api = {
     id: string,
     patch: { status?: ReviewStatus; adminReply?: string }
   ): Promise<AdminReview> {
-    const res = await fetch(`/api/admin/reviews/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(patch),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/reviews/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(patch),
+        }),
+      () => netlifyFallbackApi.updateAdminReview(token, id, patch)
+    );
   },
 
   async deleteAdminReview(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/reviews/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/reviews/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteAdminReview(token, id)
+    );
   },
 
   // Admin Preferences
   async getAdminPreferences(token: string): Promise<AdminDeskPreferences> {
-    const res = await fetch('/api/admin/preferences', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/preferences', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminPreferences(token)
+    );
   },
 
   async updateAdminPreferences(
     token: string,
     payload: AdminDeskPreferences
   ): Promise<AdminDeskPreferences> {
-    const res = await fetch('/api/admin/preferences', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/preferences', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateAdminPreferences(token, payload)
+    );
   },
 
   // Admin Categories & Menu
   async getAdminCategories(token: string): Promise<MenuCategory[]> {
-    const res = await fetch('/api/admin/categories', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/categories', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminCategories(token)
+    );
   },
 
   async createCategory(
     token: string,
     payload: { name: string; display_order: number; is_active: boolean }
   ): Promise<MenuCategory> {
-    const res = await fetch('/api/admin/categories', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/categories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.createCategory(token, payload)
+    );
   },
 
   async updateCategory(
@@ -504,37 +667,48 @@ export const api = {
     id: string,
     payload: { name: string; display_order: number; is_active: boolean }
   ): Promise<MenuCategory> {
-    const res = await fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateCategory(token, id, payload)
+    );
   },
 
   async deleteCategory(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteCategory(token, id)
+    );
   },
 
   async getAdminMenu(token: string): Promise<MenuItem[]> {
-    const res = await fetch('/api/admin/menu', { headers: authHeaders(token) });
-    return parseJson(res);
+    return callApi(
+      () => fetch('/api/admin/menu', { headers: authHeaders(token) }),
+      () => netlifyFallbackApi.getAdminMenu(token)
+    );
   },
 
   async createMenuItem(
     token: string,
     payload: Omit<MenuItem, 'id' | 'category_name' | 'created_at' | 'updated_at'>
   ): Promise<MenuItem> {
-    const res = await fetch('/api/admin/menu', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/menu', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.createMenuItem(token, payload)
+    );
   },
 
   async updateMenuItem(
@@ -542,31 +716,41 @@ export const api = {
     id: string,
     payload: Omit<MenuItem, 'id' | 'category_name' | 'created_at' | 'updated_at'>
   ): Promise<MenuItem> {
-    const res = await fetch(`/api/admin/menu/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/menu/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateMenuItem(token, id, payload)
+    );
   },
 
   async deleteMenuItem(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/menu/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/menu/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteMenuItem(token, id)
+    );
   },
 
   async uploadMenuImage(token: string, file: File): Promise<{ image_url: string }> {
-    const form = new FormData();
-    form.append('image', file);
-    const res = await fetch('/api/admin/upload', {
-      method: 'POST',
-      headers: authHeaders(token),
-      body: form,
-    });
-    return parseJson(res);
+    return callApi(
+      () => {
+        const form = new FormData();
+        form.append('image', file);
+        return fetch('/api/admin/upload', {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: form,
+        });
+      },
+      () => netlifyFallbackApi.uploadMenuImage(token, file)
+    );
   },
 
   // Admin Reservations
@@ -582,10 +766,13 @@ export const api = {
     if (params.status && params.status !== 'all') sp.set('status', params.status);
     if (params.date) sp.set('date', params.date);
 
-    const res = await fetch(`/api/admin/reservations?${sp.toString()}`, {
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/reservations?${sp.toString()}`, {
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.getAdminReservations(token, params)
+    );
   },
 
   async updateReservationStatus(
@@ -593,12 +780,15 @@ export const api = {
     id: string,
     status: ReservationStatus
   ): Promise<{ id: string; status: ReservationStatus }> {
-    const res = await fetch(`/api/admin/reservations/${encodeURIComponent(id)}/status`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify({ status }),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/reservations/${encodeURIComponent(id)}/status`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify({ status }),
+        }),
+      () => netlifyFallbackApi.updateReservationStatus(token, id, status)
+    );
   },
 
   async updateReservation(
@@ -615,31 +805,40 @@ export const api = {
       status: ReservationStatus;
     }
   ): Promise<Reservation> {
-    const res = await fetch(`/api/admin/reservations/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/reservations/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateReservation(token, id, payload)
+    );
   },
 
   async deleteReservation(token: string, id: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`/api/admin/reservations/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch(`/api/admin/reservations/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }),
+      () => netlifyFallbackApi.deleteReservation(token, id)
+    );
   },
 
   async updateSettings(
     token: string,
     payload: Omit<RestaurantSettings, 'id' | 'latitude' | 'longitude' | 'updated_at'>
   ): Promise<RestaurantSettings> {
-    const res = await fetch('/api/admin/settings', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify(payload),
-    });
-    return parseJson(res);
+    return callApi(
+      () =>
+        fetch('/api/admin/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify(payload),
+        }),
+      () => netlifyFallbackApi.updateSettings(token, payload)
+    );
   },
 };
